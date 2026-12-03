@@ -4,9 +4,18 @@ A local web app that localizes Japanese manga into English with Claude acting as
 
 ## Quick start
 
+Install the latest release (Python 3.10+):
+
+```bash
+pip install https://github.com/NTXetyee/manga-localizator/releases/download/v0.1.0/mangaloc-0.1.0-py3-none-any.whl
+mangaloc serve --open                  # http://127.0.0.1:8765
+```
+
+Or from a clone of this repository:
+
 ```bash
 pip install -e .
-python -m mangaloc serve --open        # http://127.0.0.1:8765
+python -m mangaloc serve --open
 ```
 
 1. **Settings**: choose who does the localization (see below).
