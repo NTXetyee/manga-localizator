@@ -125,7 +125,8 @@ def apply_translation(pid: str, cid: str, tr: ChapterTranslation) -> dict:
         c = _merge_characters(project, tr.character_updates)
         storage.save_project(project)
 
-    missing = sorted(b for b in missing if not by_id[b].skip)
+    # Only blocks still without English (partial re-submissions are fine).
+    missing = sorted(b for b in missing if not by_id[b].skip and not by_id[b].en)
     storage.log(pid, cid, f"translation applied: {len(tr.translations)} lines, +{g} glossary, {c} character notes")
     if missing:
         storage.log(pid, cid, f"warning: no translation for {', '.join(missing)}")

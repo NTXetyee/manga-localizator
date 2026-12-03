@@ -227,3 +227,73 @@ def test_font_sizes_scale_with_resolution():
     base = Settings(min_font_size=11, max_font_size=40)
     big = scaled_settings(base, 2600)
     assert big.min_font_size == 22 and big.max_font_size == 80
+
+
+def _region_for(img, box):
+    import cv2
+
+    from mangaloc.imaging import find_region
+
+    arr = np.array(img)
+    return find_region(arr, cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY), box)
+
+
+def test_bubble_leaking_into_white_area_is_cut():
+    """A bubble open through a thin gap into white space must not swallow it."""
+    from PIL import ImageDraw
+
+    img = Image.new("RGB", (1400, 2000), (90, 140, 90))
+    d = ImageDraw.Draw(img)
+    d.ellipse([200, 100, 600, 500], fill="white", outline="black", width=5)
+    d.rectangle([0, 700, 1400, 1000], fill="white")  # white area below
+    d.rectangle([390, 480, 410, 720], fill="white")  # thin gap joining them
+    for y in range(200, 400, 30):  # "text"
+        d.rectangle([380, y, 420, y + 18], fill="black")
+    r = _region_for(img, [370, 190, 430, 410])
+    assert r.bubble
+    assert r.bbox[3] < 560, r.bbox  # stays inside the bubble
+
+
+def test_tall_vertical_text_bubble_fully_erased():
+    """Vertical text running almost the full bubble height, near its edge."""
+    from PIL import ImageDraw
+
+    img = Image.new("RGB", (1400, 2000), (120, 120, 120))
+    d = ImageDraw.Draw(img)
+    d.ellipse([100, 100, 400, 700], fill="white", outline="black", width=5)
+    for y in range(150, 650, 25):  # column close to the left edge
+        d.rectangle([170, y, 210, y + 16], fill="black")
+    r = _region_for(img, [165, 145, 215, 655])
+    assert r.bubble
+    x0, _, x1, _ = r.bbox
+    assert x0 < 140 and x1 > 360, r.bbox  # whole bubble width, both sides of the column
+    assert r.erase[300, 190]  # the text pixels get erased
+
+
+def test_logo_on_art_is_never_a_bubble():
+    from mangaloc.imaging import BUBBLE_KINDS
+
+    assert BUBBLE_KINDS == {"speech", "thought", "narration"}
+    img = Image.new("RGB", (400, 400), (40, 120, 40))
+    from PIL import ImageDraw
+
+    ImageDraw.Draw(img).ellipse([100, 100, 300, 300], fill="white")
+    import cv2
+
+    from mangaloc.imaging import find_region
+
+    arr = np.array(img)
+    r = find_region(arr, cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY), [150, 150, 250, 250], allow_bubble=False)
+    assert not r.bubble
+
+
+def test_page_margin_is_not_a_bubble():
+    """Text in a big white margin full of art must not be treated as a bubble."""
+    from PIL import ImageDraw
+
+    img = Image.new("RGB", (1400, 2000), "white")
+    d = ImageDraw.Draw(img)
+    for x in range(300, 1300, 40):  # artwork lines inside the white area
+        d.line([(x, 100), (x + 200, 900)], fill="black", width=6)
+    r = _region_for(img, [50, 200, 110, 700])
+    assert not r.bubble

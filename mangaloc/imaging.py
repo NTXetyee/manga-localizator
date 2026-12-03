@@ -43,7 +43,51 @@ def _clip_box(box, w, h):
     return x0, y0, max(x1, x0 + 1), max(y1, y0 + 1)
 
 
-def find_region(img: np.ndarray, gray: np.ndarray, box: list[int]) -> Region:
+def _solidity(mask: np.ndarray) -> float:
+    """Area / convex-hull area. Speech bubbles are close to convex (~0.9+)."""
+    pts = cv2.findNonZero(mask)
+    if pts is None:
+        return 0.0
+    hull = cv2.convexHull(pts)
+    ha = cv2.contourArea(hull)
+    return float(mask.sum()) / ha if ha else 0.0
+
+
+def _cut_leaks(comp: np.ndarray, box, L: int) -> np.ndarray:
+    """Detach the bubble from white areas it touches through gaps (an open
+    tail, a bubble running into the panel border or page edge).
+
+    Works on the bubble's outline (text holes filled, so a column of vertical
+    text is never mistaken for a gap). If the outline isn't bubble-shaped
+    (not close to convex), apply stronger and stronger morphological openings
+    until the piece under the text box is, then grow it back to its edge.
+    """
+    x0, y0, x1, y1 = box
+    contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    solid = np.zeros_like(comp)
+    cv2.drawContours(solid, contours, -1, 1, thickness=cv2.FILLED)
+    if _solidity(solid) >= 0.88:
+        return comp
+    for frac in (0.12, 0.25, 0.4, 0.6, 0.8):
+        k = max(5, int(L * frac)) | 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        opened = cv2.morphologyEx(solid, cv2.MORPH_OPEN, kernel)
+        n, labels = cv2.connectedComponents(opened, connectivity=4)
+        sub = labels[y0:y1, x0:x1]
+        ids, counts = np.unique(sub[sub > 0], return_counts=True)
+        if not len(ids):
+            break  # cut too hard: the bubble itself vanished
+        piece = (labels == ids[np.argmax(counts)]).astype(np.uint8)
+        piece = cv2.dilate(piece, kernel) & solid
+        if _solidity(piece) >= 0.85:
+            return piece & comp
+    return comp
+
+
+BUBBLE_KINDS = {"speech", "thought", "narration"}
+
+
+def find_region(img: np.ndarray, gray: np.ndarray, box: list[int], allow_bubble: bool = True) -> Region:
     h, w = gray.shape
     x0, y0, x1, y1 = _clip_box(box, w, h)
     bw, bh = x1 - x0, y1 - y0
@@ -55,22 +99,38 @@ def find_region(img: np.ndarray, gray: np.ndarray, box: list[int]) -> Region:
     n, labels, stats, _ = cv2.connectedComponentsWithStats(light, connectivity=4)
     sub = labels[y0:y1, x0:x1]
     ids, counts = np.unique(sub[sub > 0], return_counts=True)
-    if len(ids):
+    if allow_bubble and len(ids) and counts.max() > 0.15 * bw * bh:
         lab = int(ids[np.argmax(counts)])
-        cx, cy, cw, ch, area = stats[lab]
+        L = max(bw, bh)
+        comp = (labels == lab).astype(np.uint8)
+        before = int(comp.sum())
+        # Detach white areas joined through thin gaps before judging the size.
+        comp = _cut_leaks(comp, (x0, y0, x1, y1), L)
+        trimmed = comp.sum() < 0.97 * before
+        cx, cy, cw, ch = cv2.boundingRect(comp)
+        area = int(comp.sum())
         # Vertical Japanese text is a narrow column inside a much wider bubble,
         # so compare against the box's longer side; reject regions that are
         # really panel/page background.
-        L = max(bw, bh)
         reasonable = (
-            cw <= L * 3 + 60
+            area > 0
+            and cw <= L * 3 + 60
             and ch <= L * 3 + 60
             and area <= bw * bh * 12
-            and area <= 0.2 * w * h
-            and counts.max() > 0.15 * bw * bh
+            and area <= 0.15 * w * h  # bigger than any real bubble: it's background
         )
         if reasonable:
-            comp = (labels == lab).astype(np.uint8)
+            # Bubble-shaped, and what it encloses is text, not artwork.
+            contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            outline = np.zeros_like(comp)
+            cv2.drawContours(outline, contours, -1, 1, thickness=cv2.FILLED)
+            enclosed = float(outline.sum() - area) / max(1, int(outline.sum()))
+            # A bubble contains its text. Reader boxes can be a bit off, so be
+            # lenient - unless we carved this region out of a bigger white area,
+            # where leaving text outside it would leave Japanese on the page.
+            covers = outline[y0:y1, x0:x1].mean()
+            reasonable = _solidity(outline) >= 0.7 and enclosed <= 0.4 and covers >= (0.85 if trimmed else 0.5)
+        if reasonable:
             contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
             filled = np.zeros_like(comp)
             cv2.drawContours(filled, contours, -1, 1, thickness=cv2.FILLED)
@@ -107,7 +167,7 @@ def clean_page(src: Path, dst: Path, page: Page, settings: Settings) -> None:
             continue
         if b.kind == "sfx" and settings.sfx_mode != "replace":
             continue
-        r = find_region(img, gray, b.box)
+        r = find_region(img, gray, b.box, allow_bubble=b.kind in BUBBLE_KINDS)
         b.bubble = r.bubble
         b.bubble_box = list(r.bbox)
         if r.bubble:
@@ -339,7 +399,7 @@ def render_page(clean: Path, dst: Path, page: Page, settings: Settings) -> list[
             bbox = tuple(b.bubble_box)
             # Re-detect on the cleaned page: the interior is now solid, so the
             # mask is exact (no holes where the Japanese text used to be).
-            r = find_region(arr, gray, b.box)
+            r = find_region(arr, gray, b.box, allow_bubble=b.kind in BUBBLE_KINDS)
             mask = r.interior if r.bubble else np.zeros_like(gray, bool)
             if not mask.any():
                 mask = np.zeros_like(gray, bool)
