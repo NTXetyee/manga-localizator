@@ -101,6 +101,7 @@ class Settings(BaseModel):
     # Claude Code (headless, uses the local `claude` login / subscription)
     claude_cli: str = "claude"
     claude_code_model: str = ""  # empty = CLI default
+    claude_code_effort: str = ""  # low/medium/high/xhigh/max; empty = CLI default
     # Localization
     honorifics: list[str] = Field(default_factory=lambda: ["chan", "san", "kun", "senpai"])
     sfx_mode: SfxMode = "gloss"

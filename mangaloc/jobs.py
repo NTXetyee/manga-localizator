@@ -193,6 +193,8 @@ def claude_code_command(settings, prompt: str, web: bool = True) -> list[str]:
     ]
     if settings.claude_code_model:
         cmd += ["--model", settings.claude_code_model]
+    if settings.claude_code_effort:
+        cmd += ["--effort", settings.claude_code_effort]
     return cmd
 
 

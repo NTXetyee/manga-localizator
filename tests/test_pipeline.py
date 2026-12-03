@@ -184,12 +184,13 @@ def test_overflow_reported_and_override(home, page_png, fake_engine):
 
 
 def test_claude_code_command():
-    cmd = jobs.claude_code_command(Settings(claude_cli="claude", claude_code_model="opus"), "do it")
+    cmd = jobs.claude_code_command(Settings(claude_cli="claude", claude_code_model="opus", claude_code_effort="medium"), "do it")
     assert cmd[1:3] == ["-p", "do it"]
     cfg = json.loads(cmd[cmd.index("--mcp-config") + 1])
     assert cfg["mcpServers"]["mangaloc"]["type"] == "http"
     assert "mcp__mangaloc" in cmd and "--strict-mcp-config" in cmd
     assert cmd[cmd.index("--model") + 1] == "opus"
+    assert cmd[cmd.index("--effort") + 1] == "medium"
 
 
 def test_api_request_shape(monkeypatch, page_png):
