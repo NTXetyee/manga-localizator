@@ -111,6 +111,7 @@ class Settings(BaseModel):
     font_thought: str = "ComicNeue-BoldItalic.ttf"
     min_font_size: int = 11
     max_font_size: int = 40
+    all_caps: bool = False  # letter dialogue in capitals, like most official English releases
 
 
 # ---------------------------------------------------------------- engine I/O

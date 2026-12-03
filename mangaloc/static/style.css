@@ -137,3 +137,5 @@ legend { color: var(--muted); padding: 0 6px; font-size: 12.5px; }
   .editor { grid-template-columns: 80px 1fr; }
   .side { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--line); max-height: 50vh; }
 }
+label.check { display: flex; align-items: center; gap: 6px; align-self: end; padding-bottom: 6px; }
+label.check > input { width: auto; margin: 0; }

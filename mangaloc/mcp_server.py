@@ -40,7 +40,8 @@ Workflow for a chapter (project_id + chapter_id from list_work):
 2. For each page: view_page, then submit_page_text with every text block (normalized 0-1000 boxes, reading order).
 3. get_script - the whole chapter's Japanese with block ids. Read it all before translating.
 4. submit_translation - English for every block id, plus speaker fixes, new glossary entries, character notes and a chapter summary.
-5. render - typesets the pages. It reports blocks whose text overflowed; shorten those with fix_block and render those pages again.
+5. render - typesets the pages. It reports blocks whose text did not fit even at the minimum font size; rephrase only those more compactly
+   with fix_block (keep the full meaning and natural sentences - do not clip them into fragments) and render again.
 6. view_rendered_page on a few pages (and every page with problems) to check the lettering. Fix with fix_block, re-render.
 Finish by calling mark_done."""
 

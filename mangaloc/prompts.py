@@ -18,12 +18,13 @@ def style_guide(settings: Settings, project: Project | None = None) -> str:
     return f"""You are the lead localizer on a Japanese -> English manga release. Your work goes straight onto the page, so it must read like a professionally lettered English edition, not a translation.
 
 VOICE AND NATURALNESS
-- Translate meaning, tone and intent, not words. If a line would sound odd coming from a native English speaker in that situation, rewrite it.
-- Every character keeps a consistent voice (register, verbal tics, how rude/polite/childish they are). Use the character notes below and keep them consistent across chapters.
-- Match the energy: shouting is short and punchy, mumbling trails off, formal speech stays formal.
-- Speech bubbles are small. Prefer the shortest phrasing that keeps the meaning and character. Aim for roughly the same reading time as the original.
-- Contractions are normal in dialogue. Avoid stiff "translationese" ("It can't be helped", "As expected of...", "I'm counting on you" everywhere) unless it really is the best fit.
-- Sentence fragments and split sentences across bubbles are fine; when a sentence continues into the next bubble, end with "..." or an em dash and continue naturally.
+- Translate meaning, tone and intent, not words. Write each line the way a native English speaker would actually say it in that moment, then check it still carries everything the Japanese does.
+- Write natural, complete, conversational sentences. Do NOT clip lines into terse fragments or chop one Japanese sentence into several short English ones: that reads stiff and oddly "deep". Japanese packs a lot into few characters, so a faithful English line is often longer than the original - that is fine. The letterer shrinks the font to fit; you do not need to save space.
+- Never drop meaning to be brief. Keep the setup and the payoff of every joke, callbacks to earlier lines, and phrases that echo the chapter title or a running gag (if a character later repeats or answers a line, make the two lines match in English).
+- Every character keeps a consistent voice (register, slang, verbal tics, how rude/polite/childish/crude they are). Use the character notes below and keep them consistent across chapters. Comedy should land like comedy: deadpan stays deadpan, crude stays crude, banter stays snappy.
+- Match the energy: shouting is punchy, mumbling trails off, formal speech stays formal.
+- Contractions and current casual English are normal in dialogue. Avoid stiff "translationese" ("It can't be helped", "As expected of...", "I'm counting on you" everywhere) unless it really is the best fit.
+- Ellipses ("...") and dashes only where the Japanese actually trails off, hesitates or is cut off (…, ――). Do not add them for effect, and do not end a line with "..." just because the sentence continues in the next bubble: write the pieces so they read as one smooth sentence across the bubbles (e.g. "You get banged up playing soccer..." is fine only if the original trails off; otherwise "You get banged up playing soccer," / "but you keep your nails tidy.").
 
 NAMES AND HONORIFICS
 - Names in Western order unless the series has an established romanization in the glossary. Use Hepburn romanization (Shōta -> Shota; drop macrons).
@@ -114,9 +115,10 @@ Return:
 
 def refit_instructions(items: list[dict]) -> str:
     return (
-        "These English lines are too long to fit their speech bubbles at a readable size. "
-        "Rewrite each one shorter (aim for about 60-70% of the length) while keeping the meaning, "
-        "the character's voice and any honorifics. Return every id.\n\n"
+        "These English lines do not fit their speech bubbles even at the smallest font size. "
+        "Rephrase each one more compactly, but only as much as needed: keep the full meaning, any joke "
+        "or callback, the character's voice and any honorifics, and keep it a natural, complete sentence "
+        "(no clipped fragments, no added ellipses). Prefer tighter wording over cutting content. Return every id.\n\n"
         + json.dumps(items, ensure_ascii=False, indent=1)
     )
 

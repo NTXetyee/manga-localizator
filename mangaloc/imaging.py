@@ -380,6 +380,8 @@ def render_page(clean: Path, dst: Path, page: Page, settings: Settings) -> list[
         text = b.en.strip()
         if b.skip or not text:
             continue
+        if settings.all_caps:
+            text = text.upper()
         fnt_name = _style_for(b, settings)
 
         if b.kind == "sfx" and settings.sfx_mode == "leave":

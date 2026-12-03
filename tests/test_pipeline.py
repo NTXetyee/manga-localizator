@@ -297,3 +297,25 @@ def test_page_margin_is_not_a_bubble():
         d.line([(x, 100), (x + 200, 900)], fill="black", width=6)
     r = _region_for(img, [50, 200, 110, 700])
     assert not r.bubble
+
+
+def test_style_guide_favors_natural_sentences():
+    from mangaloc.prompts import refit_instructions, style_guide
+
+    g = style_guide(Settings())
+    assert "shortest phrasing" not in g and "complete" in g
+    assert "60-70%" not in refit_instructions([])
+
+
+def test_all_caps_lettering(home, page_png, fake_engine):
+    png, _ = page_png
+    p = storage.create_project("Caps")
+    ch = _chapter(p.id, png, "Chapter 1", 1)
+    pipeline.run_api(p.id, ch.id, ["read", "translate"], threading.Event())
+    plain = pipeline.render(p.id, ch.id, settings=Settings())
+    a = np.array(Image.open(storage.out_path(p.id, ch.id, storage.load_chapter(p.id, ch.id).pages[0])))
+    pipeline.render(p.id, ch.id, settings=Settings(all_caps=True))
+    b = np.array(Image.open(storage.out_path(p.id, ch.id, storage.load_chapter(p.id, ch.id).pages[0])))
+    assert plain[0] == [] and (a != b).any()
+    # stored text is untouched; caps is a lettering choice only
+    assert storage.load_chapter(p.id, ch.id).pages[0].blocks[0].en == "Hey, Senpai! Wait up!"

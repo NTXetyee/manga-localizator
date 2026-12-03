@@ -483,6 +483,7 @@ function fillSettingsForm() {
     if (!el.name || !(el.name in SETTINGS)) continue;
     if (el.type === "radio") el.checked = SETTINGS[el.name] === el.value;
     else if (el.name === "honorifics") el.value = SETTINGS.honorifics.join(", ");
+    else if (el.type === "checkbox") el.checked = !!SETTINGS[el.name];
     else el.value = SETTINGS[el.name] ?? "";
   }
   syncEngineFieldsets();
@@ -499,6 +500,7 @@ function readSettingsForm() {
     if (el.type === "radio") { if (el.checked) out[el.name] = el.value; continue; }
     if (el.name === "honorifics") out.honorifics = el.value.split(",").map((s) => s.trim().replace(/^-/, "")).filter(Boolean);
     else if (el.type === "number") out[el.name] = Number(el.value);
+    else if (el.type === "checkbox") out[el.name] = el.checked;
     else out[el.name] = el.value;
   }
   return out;
