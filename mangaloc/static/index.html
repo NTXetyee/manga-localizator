@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manga Localizator</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#/">漫 <span>Manga Localizator</span></a>
+  <nav id="crumbs"></nav>
+  <div class="spacer"></div>
+  <span id="engine-badge" class="badge"></span>
+  <button class="ghost" id="btn-connect">Connect session</button>
+  <button class="ghost" id="btn-settings">Settings</button>
+</header>
+
+<main id="view"></main>
+
+<dialog id="dlg-settings">
+  <form method="dialog" id="settings-form">
+    <h2>Settings</h2>
+
+    <fieldset>
+      <legend>Who does the localization</legend>
+      <label class="engine-opt"><input type="radio" name="engine" value="api">
+        <div><b>Claude API</b><small>The app calls Claude directly. Needs an API key (or <code>ant auth login</code>). Billed per token.</small></div></label>
+      <label class="engine-opt"><input type="radio" name="engine" value="claude_code">
+        <div><b>Claude Code: automatic</b><small>The app starts a headless <code>claude</code> session using your Claude subscription login. That session reads, translates, letters and checks the pages through this app's tools.</small></div></label>
+      <label class="engine-opt"><input type="radio" name="engine" value="session">
+        <div><b>Connected session</b><small>You open Claude Code (or Claude Desktop) yourself, connect it to this app over MCP, and drive it. Best when you want to talk the translation through.</small></div></label>
+    </fieldset>
+
+    <fieldset data-engine="api">
+      <legend>Claude API</legend>
+      <label>API key <input name="api_key" type="password" placeholder="leave empty to use ANTHROPIC_API_KEY or ant auth login" autocomplete="off"></label>
+      <div class="row">
+        <label>Model <input name="api_model"></label>
+        <label>Effort <select name="api_effort"><option>low</option><option>medium</option><option>high</option><option>xhigh</option><option>max</option></select></label>
+        <label>Parallel pages <input name="api_concurrency" type="number" min="1" max="16"></label>
+      </div>
+    </fieldset>
+
+    <fieldset data-engine="claude_code">
+      <legend>Claude Code</legend>
+      <div class="row">
+        <label>CLI command <input name="claude_cli"></label>
+        <label>Model (optional) <input name="claude_code_model" placeholder="CLI default"></label>
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Localization</legend>
+      <label>Honorifics to keep (comma separated) <input name="honorifics"></label>
+      <label>Sound effects <select name="sfx_mode">
+        <option value="gloss">Keep original art, add small English next to it</option>
+        <option value="replace">Erase and replace with English</option>
+        <option value="leave">Leave untouched</option>
+      </select></label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Lettering</legend>
+      <div class="row">
+        <label>Dialogue font <input name="font"></label>
+        <label>Thought font <input name="font_thought"></label>
+        <label>SFX font <input name="font_sfx"></label>
+      </div>
+      <div class="row">
+        <label>Min size <input name="min_font_size" type="number"></label>
+        <label>Max size <input name="max_font_size" type="number"></label>
+      </div>
+      <small class="muted">Font files live in <code>mangaloc/fonts/</code>, or give an absolute path to any .ttf/.otf.</small>
+    </fieldset>
+
+    <p id="check-result" class="muted"></p>
+    <div class="actions">
+      <button type="button" class="ghost" id="btn-check">Test connection</button>
+      <div class="spacer"></div>
+      <button value="cancel" class="ghost">Close</button>
+      <button type="button" id="btn-save-settings">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-connect">
+  <form method="dialog">
+    <h2>Connect a Claude session</h2>
+    <p>This app is an MCP server. Any Claude Code or Claude Desktop session can connect to it and do the localization with the same tools the automatic mode uses.</p>
+    <h3>Claude Code</h3>
+    <p>Run once in a terminal:</p>
+    <pre id="cmd-claude"></pre>
+    <p>Then, in a Claude Code session, say:</p>
+    <pre id="cmd-prompt"></pre>
+    <h3>Claude Desktop / other clients (stdio)</h3>
+    <p>Add an MCP server that runs <code id="cmd-stdio"></code> from this project folder.</p>
+    <h3>Endpoint</h3>
+    <pre id="cmd-url"></pre>
+    <p class="muted">Tip: set the engine to <b>Connected session</b> and press Run on a chapter to put it in the session's queue (<code>list_work</code> shows it as <i>waiting_for_session</i>).</p>
+    <div class="actions"><div class="spacer"></div><button value="close">Close</button></div>
+  </form>
+</dialog>
+
+<template id="tpl-toast"><div class="toast"></div></template>
+<script src="/static/app.js"></script>
+</body>
+</html>

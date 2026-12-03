@@ -1,0 +1,228 @@
+"""End-to-end pipeline tests with a fake Claude (no API calls)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+from pathlib import Path
+
+import httpx2 as httpx
+import numpy as np
+import pytest
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).parent))
+from fixtures import make_page  # noqa: E402
+
+from mangaloc import jobs, pipeline, storage  # noqa: E402
+from mangaloc.models import (  # noqa: E402
+    BlockTranslation,
+    ChapterTranslation,
+    CharacterUpdate,
+    GlossaryEntry,
+    PageReading,
+    ReadBlock,
+    RefitResult,
+    Settings,
+)
+
+W, H = 900, 1300
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("MANGALOC_HOME", str(tmp_path / "ws"))
+    return tmp_path
+
+
+@pytest.fixture
+def page_png(tmp_path):
+    p = tmp_path / "page.png"
+    blocks = make_page(p)
+    return p, blocks
+
+
+def reading_from(blocks) -> PageReading:
+    out = []
+    for b in blocks:
+        x0, y0, x1, y1 = b["box"]
+        out.append(
+            ReadBlock(
+                kind=b["kind"], jp=b["jp"], speaker="", emphasis="normal",
+                x0=round(x0 / W * 1000), y0=round(y0 / H * 1000), x1=round(x1 / W * 1000), y1=round(y1 / H * 1000),
+            )
+        )
+    return PageReading(blocks=out)
+
+
+EN = {
+    "ねえ、先輩！待って": "Hey, Senpai! Wait up!",
+    "なんだよ田中さん": "What now, Tanaka-san?",
+    "その日の放課後": "Later that day, after school...",
+    "どうしようかな…": "What should I do...?",
+    "ドン": "BAM",
+    "立入禁止": "KEEP OUT",
+}
+
+
+class FakeEngine:
+    """Stands in for ApiEngine; records the context it was given."""
+
+    calls: list[dict] = []
+
+    def __init__(self, settings):
+        self.settings = settings
+        self._blocks = None
+
+    def read_page(self, image, project):
+        return reading_from(FakeEngine.page_blocks)
+
+    def translate(self, project, chapter, images, summaries):
+        FakeEngine.calls.append({"chapter": chapter.id, "summaries": list(summaries), "glossary": [g.jp for g in project.glossary]})
+        tr = []
+        for p in chapter.pages:
+            for b in p.blocks:
+                tr.append(BlockTranslation(id=b.id, en=EN.get(b.jp, "?"), note="", emphasis=b.emphasis))
+        return ChapterTranslation(
+            translations=tr,
+            speakers=[],
+            new_glossary=[GlossaryEntry(jp="先輩", en="Senpai", note="")],
+            character_updates=[CharacterUpdate(name_jp="田中", name_en="Tanaka", description="kouhai", voice="eager")],
+            summary=f"Summary of {chapter.title}.",
+        )
+
+    def refit(self, project, items):
+        return RefitResult(lines=[])
+
+    def research(self, project, sample_jp=""):
+        return "BACKGROUND: test series", ["https://example.org/series"]
+
+
+@pytest.fixture
+def fake_engine(monkeypatch, page_png):
+    import mangaloc.engine_api as ea
+
+    FakeEngine.calls = []
+    FakeEngine.page_blocks = page_png[1]
+    monkeypatch.setattr(ea, "ApiEngine", FakeEngine)
+    return FakeEngine
+
+
+def _chapter(pid, png: Path, title, number):
+    return storage.create_chapter(pid, title, [("p1.png", png.read_bytes())], number)
+
+
+def test_full_chapter_run(home, page_png, fake_engine):
+    png, _ = page_png
+    p = storage.create_project("Test Series")
+    ch = _chapter(p.id, png, "Chapter 1", 1)
+    pipeline.run_api(p.id, ch.id, ["read", "translate", "render"], threading.Event())
+
+    ch = storage.load_chapter(p.id, ch.id)
+    assert ch.status == "done"
+    assert ch.summary == "Summary of Chapter 1."
+    page = ch.pages[0]
+    assert page.read and page.rendered
+    assert [b.en for b in page.blocks][:2] == ["Hey, Senpai! Wait up!", "What now, Tanaka-san?"]
+    assert page.overflow == []
+    # bubbles detected as bubbles, sign as text-on-art
+    kinds = {b.jp: b.bubble for b in page.blocks}
+    assert kinds["ねえ、先輩！待って"] and kinds["なんだよ田中さん"] and kinds["その日の放課後"]
+    assert not kinds["立入禁止"]
+    # the Japanese is gone from the cleaned bubble: interior is near-white
+    clean = np.array(Image.open(storage.clean_path(p.id, ch.id, page)).convert("L"))
+    assert clean[110:280, 205:280].min() > 200
+    # series memory grew, research ran before the first translation
+    proj = storage.load_project(p.id)
+    assert proj.background.startswith("BACKGROUND") and proj.background_sources
+    assert [g.jp for g in proj.glossary] == ["先輩"]
+    assert proj.characters[0].name_en == "Tanaka"
+
+
+def test_summaries_flow_in_chapter_order(home, page_png, fake_engine):
+    png, _ = page_png
+    p = storage.create_project("Order Test")
+    # uploaded out of order on purpose
+    c3 = _chapter(p.id, png, "Chapter 3", 3)
+    c1 = _chapter(p.id, png, "Chapter 1", 1)
+    c2 = _chapter(p.id, png, "Chapter 2", 2)
+
+    storage.save_settings(Settings(engine="api"))
+    job = jobs.start_series(p.id)
+    job.thread.join(timeout=120)
+
+    order = [c["chapter"] for c in fake_engine.calls]
+    assert order == [c1.id, c2.id, c3.id]
+    ctx = {c["chapter"]: c for c in fake_engine.calls}
+    assert ctx[c1.id]["summaries"] == []
+    assert ctx[c2.id]["summaries"] == [("Chapter 1", "Summary of Chapter 1.")]
+    assert [t for t, _ in ctx[c3.id]["summaries"]] == ["Chapter 1", "Chapter 2"]
+    # glossary learned in ch1 is available to ch2
+    assert ctx[c2.id]["glossary"] == ["先輩"]
+    assert all(storage.load_chapter(p.id, c.id).status == "done" for c in (c1, c2, c3))
+
+
+def test_session_mode_queues(home, page_png):
+    png, _ = page_png
+    p = storage.create_project("Session Test")
+    c = _chapter(p.id, png, "Chapter 1", 1)
+    storage.save_settings(Settings(engine="session"))
+    jobs.start(p.id, c.id, ["read", "translate", "render"])
+    assert storage.load_chapter(p.id, c.id).status == "waiting_for_session"
+
+
+def test_overflow_reported_and_override(home, page_png, fake_engine):
+    png, blocks = page_png
+    p = storage.create_project("Overflow")
+    ch = _chapter(p.id, png, "Chapter 1", 1)
+    pipeline.apply_reading(p.id, ch.id, 0, reading_from(blocks))
+    bid = storage.load_chapter(p.id, ch.id).pages[0].blocks[0].id
+    pipeline.update_block(p.id, ch.id, bid, en=" ".join(["Supercalifragilistic"] * 200))
+    res = pipeline.render(p.id, ch.id)
+    assert bid in res[0]
+
+
+def test_claude_code_command():
+    cmd = jobs.claude_code_command(Settings(claude_cli="claude", claude_code_model="opus"), "do it")
+    assert cmd[1:3] == ["-p", "do it"]
+    cfg = json.loads(cmd[cmd.index("--mcp-config") + 1])
+    assert cfg["mcpServers"]["mangaloc"]["type"] == "http"
+    assert "mcp__mangaloc" in cmd and "--strict-mcp-config" in cmd
+    assert cmd[cmd.index("--model") + 1] == "opus"
+
+
+def test_api_request_shape(monkeypatch, page_png):
+    """The real ApiEngine builds a valid request (captured, not sent)."""
+    import anthropic
+
+    from mangaloc.engine_api import ApiEngine, EngineError
+    from mangaloc.models import Project
+
+    seen = {}
+
+    def handler(request: httpx.Request):
+        seen["body"] = json.loads(request.content)
+        seen["beta"] = request.headers.get("anthropic-beta")
+        return httpx.Response(400, json={"type": "error", "error": {"type": "invalid_request_error", "message": "captured"}})
+
+    eng = ApiEngine(Settings(api_key="sk-test"))
+    eng.client = anthropic.Anthropic(api_key="sk-test", http_client=httpx.Client(transport=httpx.MockTransport(handler)), max_retries=0)
+    with pytest.raises(EngineError):
+        eng.read_page(page_png[0], Project(id="x", name="X"))
+    body = seen["body"]
+    assert body["model"] == "claude-opus-5-5"
+    assert body["thinking"] == {"type": "adaptive"}
+    assert body["output_config"]["effort"] == "high"
+    assert body["output_config"]["format"]["type"] == "json_schema"
+    assert body["fallbacks"] == "default"
+    assert "server-side-fallback" in seen["beta"]
+    assert body["messages"][0]["content"][0]["type"] == "image"
+
+
+def test_font_sizes_scale_with_resolution():
+    from mangaloc.imaging import scaled_settings
+
+    base = Settings(min_font_size=11, max_font_size=40)
+    big = scaled_settings(base, 2600)
+    assert big.min_font_size == 22 and big.max_font_size == 80

@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mangaloc"
+version = "0.1.0"
+description = "Japanese -> English manga localization app powered by Claude"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "anthropic>=2.17",
+  "fastapi>=0.110",
+  "uvicorn>=0.29",
+  "python-multipart>=0.0.9",
+  "pydantic>=2.6",
+  "pillow>=10.0",
+  "opencv-python-headless>=4.9",
+  "numpy>=1.26",
+  "mcp>=2.3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+mangaloc = "mangaloc.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["mangaloc*"]
+
+[tool.setuptools.package-data]
+mangaloc = ["static/*", "fonts/*"]

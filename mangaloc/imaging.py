@@ -1,0 +1,394 @@
+"""Image work: bubble detection, text removal, typesetting.
+
+Claude gives us rough boxes. Here we turn them into exact masks:
+  * if the box sits in a closed light region (a speech bubble or caption box),
+    flood that region -> bubble interior. Erase = repaint it in its own color.
+    The bubble shape is also the typesetting area, so English text follows the
+    oval instead of a rectangle.
+  * otherwise (text on art) we find the stroke pixels in the box and inpaint.
+"""
+
+from __future__ import annotations
+
+import io
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from .models import Block, Page, Settings
+
+FONT_DIR = Path(__file__).parent / "fonts"
+
+
+# ---------------------------------------------------------------- detection
+
+
+@dataclass
+class Region:
+    bubble: bool
+    interior: np.ndarray  # bool mask (full page) - where text may go
+    erase: np.ndarray  # bool mask (full page) - pixels to clear
+    bg: tuple[int, int, int]  # fill color for bubbles
+    bbox: tuple[int, int, int, int]  # x0, y0, x1, y1 of interior
+
+
+def _clip_box(box, w, h):
+    x0, y0, x1, y1 = box
+    x0, x1 = sorted((max(0, min(w - 1, int(x0))), max(0, min(w, int(x1)))))
+    y0, y1 = sorted((max(0, min(h - 1, int(y0))), max(0, min(h, int(y1)))))
+    return x0, y0, max(x1, x0 + 1), max(y1, y0 + 1)
+
+
+def find_region(img: np.ndarray, gray: np.ndarray, box: list[int]) -> Region:
+    h, w = gray.shape
+    x0, y0, x1, y1 = _clip_box(box, w, h)
+    bw, bh = x1 - x0, y1 - y0
+    box_mask = np.zeros_like(gray, dtype=bool)
+    box_mask[y0:y1, x0:x1] = True
+
+    # --- bubble attempt: light connected region that contains the box
+    light = (gray > 190).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(light, connectivity=4)
+    sub = labels[y0:y1, x0:x1]
+    ids, counts = np.unique(sub[sub > 0], return_counts=True)
+    if len(ids):
+        lab = int(ids[np.argmax(counts)])
+        cx, cy, cw, ch, area = stats[lab]
+        # Vertical Japanese text is a narrow column inside a much wider bubble,
+        # so compare against the box's longer side; reject regions that are
+        # really panel/page background.
+        L = max(bw, bh)
+        reasonable = (
+            cw <= L * 3 + 60
+            and ch <= L * 3 + 60
+            and area <= bw * bh * 12
+            and area <= 0.2 * w * h
+            and counts.max() > 0.15 * bw * bh
+        )
+        if reasonable:
+            comp = (labels == lab).astype(np.uint8)
+            contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+            filled = np.zeros_like(comp)
+            cv2.drawContours(filled, contours, -1, 1, thickness=cv2.FILLED)
+            # Interior without the inked border.
+            k = max(2, int(min(cw, ch) * 0.01))
+            inner = cv2.erode(filled, np.ones((2 * k + 1, 2 * k + 1), np.uint8))
+            erase = inner.astype(bool)
+            # Remove text that touched the border (it's in `filled`, not `comp`).
+            pix = img[comp.astype(bool)]
+            bg = tuple(int(v) for v in np.median(pix, axis=0)) if len(pix) else (255, 255, 255)
+            ys, xs = np.nonzero(inner)
+            if len(xs):
+                return Region(True, inner.astype(bool), erase, bg, (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1))
+
+    # --- text on art: stroke pixels inside the box
+    crop = gray[y0:y1, x0:x1]
+    thr, binr = cv2.threshold(crop, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    dark_frac = (binr == 0).mean()
+    strokes = (binr == 0) if dark_frac < 0.5 else (binr == 255)
+    strokes = cv2.dilate(strokes.astype(np.uint8), np.ones((5, 5), np.uint8), iterations=2).astype(bool)
+    erase = np.zeros_like(box_mask)
+    erase[y0:y1, x0:x1] = strokes
+    return Region(False, box_mask, erase, (255, 255, 255), (x0, y0, x1, y1))
+
+
+def clean_page(src: Path, dst: Path, page: Page, settings: Settings) -> None:
+    """Erase original text for every block that will be replaced."""
+    img = np.array(Image.open(src).convert("RGB"))
+    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    inpaint_mask = np.zeros(gray.shape, np.uint8)
+
+    for b in page.blocks:
+        if b.skip or not b.en.strip():
+            continue
+        if b.kind == "sfx" and settings.sfx_mode != "replace":
+            continue
+        r = find_region(img, gray, b.box)
+        b.bubble = r.bubble
+        b.bubble_box = list(r.bbox)
+        if r.bubble:
+            img[r.erase] = r.bg
+        else:
+            inpaint_mask[r.erase] = 255
+
+    if inpaint_mask.any():
+        bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+        bgr = cv2.inpaint(bgr, inpaint_mask, 6, cv2.INPAINT_TELEA)
+        img = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(img).save(dst)
+
+
+# ---------------------------------------------------------------- typesetting
+
+
+@lru_cache(maxsize=256)
+def font(name: str, size: int) -> ImageFont.FreeTypeFont:
+    p = Path(name)
+    if not p.is_absolute():
+        p = FONT_DIR / name
+    return ImageFont.truetype(str(p), size)
+
+
+def _row_spans(mask: np.ndarray) -> list[tuple[int, int] | None]:
+    """For each row: (left, right) of the mask's longest run, or None."""
+    spans: list[tuple[int, int] | None] = []
+    for row in mask:
+        xs = np.flatnonzero(row)
+        if len(xs) == 0:
+            spans.append(None)
+            continue
+        # split into runs, keep the widest
+        breaks = np.flatnonzero(np.diff(xs) > 1)
+        starts = np.concatenate(([xs[0]], xs[breaks + 1]))
+        ends = np.concatenate((xs[breaks], [xs[-1]]))
+        i = int(np.argmax(ends - starts))
+        spans.append((int(starts[i]), int(ends[i]) + 1))
+    return spans
+
+
+def _band(spans, top: int, bottom: int):
+    """Horizontal span available across rows [top, bottom)."""
+    lo, hi = -10**9, 10**9
+    if top < 0 or bottom > len(spans):
+        return None
+    for s in spans[top:bottom]:
+        if s is None:
+            return None
+        lo, hi = max(lo, s[0]), min(hi, s[1])
+    return (lo, hi) if hi > lo else None
+
+
+@dataclass
+class Layout:
+    size: int
+    lines: list[tuple[str, int, int]]  # text, center x, top y
+    fits: bool
+
+
+def _wrap_into(words, spans, size, fnt, cy, mask_h, offset_y, pad, cap=None):
+    lh = int(size * 1.12)
+    for n in range(1, 40):
+        total = n * lh
+        if total > mask_h:
+            return None
+        top = int(cy - total / 2) - offset_y
+        lines, i = [], 0
+        ok = True
+        for li in range(n):
+            band = _band(spans, top + li * lh, top + (li + 1) * lh)
+            if band is None:
+                ok = False
+                break
+            avail = band[1] - band[0] - 2 * pad
+            if cap is not None:
+                avail = min(avail, cap)
+            if avail <= size:
+                ok = False
+                break
+            line = []
+            while i < len(words):
+                cand = " ".join(line + [words[i]])
+                if fnt.getlength(cand) <= avail:
+                    line.append(words[i])
+                    i += 1
+                else:
+                    break
+            if not line:
+                if i < len(words):  # one word wider than the line
+                    ok = False
+                    break
+            lines.append((" ".join(line), (band[0] + band[1]) // 2, top + li * lh + offset_y))
+            if i >= len(words):
+                break
+        if ok and i >= len(words):
+            # Recenter vertically for the real line count.
+            real = len(lines) * lh
+            shift = (total - real) // 2
+            return [(t, x, y + shift) for t, x, y in lines]
+        if not ok and n > 1 and i == 0:
+            return None
+    return None
+
+
+def _balance(res, words, spans, size, fnt, cy, mask_h, y0):
+    """Same number of lines, but evenly filled (no one-word last line)."""
+    n = len(res)
+    if n < 2:
+        return res
+    total = fnt.getlength(" ".join(words))
+    cap = total / n
+    longest = max(fnt.getlength(t) for t, _, _ in res)
+    while cap < longest:
+        alt = _wrap_into(words, spans, size, fnt, cy, mask_h, y0, pad=1, cap=cap)
+        if alt and len(alt) == n:
+            return alt
+        cap *= 1.06
+    return res
+
+
+def layout_text(text: str, mask: np.ndarray, bbox, settings: Settings, fnt_name: str, max_size: int) -> Layout:
+    x0, y0, x1, y1 = bbox
+    sub = mask[y0:y1, x0:x1]
+    # Keep text off the bubble edge.
+    margin = max(2, int(min(sub.shape) * 0.06))
+    sub = cv2.erode(sub.astype(np.uint8), np.ones((2 * margin + 1, 2 * margin + 1), np.uint8)).astype(bool)
+    if not sub.any():
+        sub = mask[y0:y1, x0:x1]
+    spans = _row_spans(sub)
+    ys = [i for i, s in enumerate(spans) if s]
+    if not ys:
+        return Layout(settings.min_font_size, [(text, (x0 + x1) // 2, y0)], False)
+    cy = (ys[0] + ys[-1]) / 2 + y0
+    mask_h = ys[-1] - ys[0] + 1
+    words = text.split()
+    spans_abs = [(s[0] + x0, s[1] + x0) if s else None for s in spans]
+
+    for size in range(max_size, settings.min_font_size - 1, -1):
+        fnt = font(fnt_name, size)
+        res = _wrap_into(words, spans_abs, size, fnt, cy, mask_h, y0, pad=1)
+        if res:
+            return Layout(size, _balance(res, words, spans_abs, size, fnt, cy, mask_h, y0), True)
+    # Doesn't fit: render at min size anyway, plain greedy wrap on the bbox.
+    size = settings.min_font_size
+    fnt = font(fnt_name, size)
+    width = max(size * 3, x1 - x0)
+    lines, cur = [], ""
+    for w_ in words:
+        cand = (cur + " " + w_).strip()
+        if fnt.getlength(cand) <= width or not cur:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = w_
+    if cur:
+        lines.append(cur)
+    lh = int(size * 1.12)
+    top = int(cy - len(lines) * lh / 2)
+    return Layout(size, [(t, (x0 + x1) // 2, top + i * lh) for i, t in enumerate(lines)], False)
+
+
+def _style_for(b: Block, settings: Settings):
+    if b.kind == "sfx":
+        return settings.font_sfx
+    if b.kind == "thought":
+        return settings.font_thought
+    return settings.font
+
+
+def _max_size(b: Block, bbox, settings: Settings) -> int:
+    if b.font_size:
+        return b.font_size
+    bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    cap = settings.max_font_size
+    if b.emphasis == "shout":
+        cap = int(cap * 1.3)
+    elif b.emphasis == "whisper":
+        cap = int(cap * 0.7)
+    if b.kind == "sfx" and settings.sfx_mode == "gloss":
+        cap = min(cap, round(settings.max_font_size * 0.6))
+    return max(settings.min_font_size, min(cap, int(min(bw, bh) * 0.45)))
+
+
+REFERENCE_PAGE_HEIGHT = 1300  # font sizes in Settings are for a page this tall
+
+
+def scaled_settings(settings: Settings, page_height: int) -> Settings:
+    """Scale font size limits to the page resolution."""
+    f = max(0.6, min(3.0, page_height / REFERENCE_PAGE_HEIGHT))
+    return settings.model_copy(
+        update={"min_font_size": max(8, round(settings.min_font_size * f)), "max_font_size": round(settings.max_font_size * f)}
+    )
+
+
+def render_page(clean: Path, dst: Path, page: Page, settings: Settings) -> list[str]:
+    """Typeset English onto the cleaned page. Returns ids of blocks that overflowed."""
+    settings = scaled_settings(settings, page.height)
+    base = Image.open(clean).convert("RGB")
+    arr = np.array(base)
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    draw = ImageDraw.Draw(base)
+    overflow: list[str] = []
+    h, w = gray.shape
+
+    for b in sorted(page.blocks, key=lambda x: x.order):
+        text = b.en.strip()
+        if b.skip or not text:
+            continue
+        fnt_name = _style_for(b, settings)
+
+        if b.kind == "sfx" and settings.sfx_mode == "leave":
+            continue
+        if b.kind == "sfx" and settings.sfx_mode == "gloss":
+            # Small caption tucked against the original SFX.
+            x0, y0, x1, y1 = _clip_box(b.box, w, h)
+            size = _max_size(b, (x0, y0, x1, y1), settings)
+            fnt = font(fnt_name, size)
+            tw = fnt.getlength(text)
+            tx = min(max(0, x0), w - int(tw) - 2)
+            ty = min(y1 + 2, h - size - 4)
+            draw.text((tx, ty), text, font=fnt, fill=(0, 0, 0), stroke_width=max(2, size // 7), stroke_fill=(255, 255, 255))
+            continue
+
+        if b.bubble and b.bubble_box:
+            bbox = tuple(b.bubble_box)
+            # Re-detect on the cleaned page: the interior is now solid, so the
+            # mask is exact (no holes where the Japanese text used to be).
+            r = find_region(arr, gray, b.box)
+            mask = r.interior if r.bubble else np.zeros_like(gray, bool)
+            if not mask.any():
+                mask = np.zeros_like(gray, bool)
+                mask[bbox[1]:bbox[3], bbox[0]:bbox[2]] = True
+            bg = r.bg
+        else:
+            bbox = _clip_box(b.box, w, h)
+            mask = np.zeros_like(gray, bool)
+            mask[bbox[1]:bbox[3], bbox[0]:bbox[2]] = True
+            bg = None
+
+        lay = layout_text(text, mask, bbox, settings, fnt_name, _max_size(b, bbox, settings))
+        if not lay.fits:
+            overflow.append(b.id)
+        fnt = font(fnt_name, lay.size)
+
+        on_art = not b.bubble
+        dark_bg = bg is not None and sum(bg) / 3 < 110
+        fill = (255, 255, 255) if dark_bg else (0, 0, 0)
+        stroke = max(2, lay.size // 7) if on_art else 0
+        for line, cx, ty in lay.lines:
+            draw.text(
+                (cx, ty),
+                line,
+                font=fnt,
+                fill=fill,
+                anchor="ma",
+                stroke_width=stroke,
+                stroke_fill=(255, 255, 255),
+            )
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    base.save(dst)
+    return overflow
+
+
+# ---------------------------------------------------------------- helpers for Claude
+
+
+def page_for_claude(src: Path, max_side: int = 1568) -> tuple[bytes, int, int]:
+    """PNG bytes downscaled for vision input (coordinates are normalized anyway)."""
+    img = Image.open(src).convert("RGB")
+    scale = min(1.0, max_side / max(img.size))
+    if scale < 1.0:
+        img = img.resize((round(img.width * scale), round(img.height * scale)), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, "PNG", optimize=True)
+    return buf.getvalue(), img.width, img.height
+
+
+def norm_to_px(v: int, size: int) -> int:
+    return int(round(max(0, min(1000, v)) / 1000 * size))
