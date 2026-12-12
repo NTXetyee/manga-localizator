@@ -319,3 +319,65 @@ def test_all_caps_lettering(home, page_png, fake_engine):
     assert plain[0] == [] and (a != b).any()
     # stored text is untouched; caps is a lettering choice only
     assert storage.load_chapter(p.id, ch.id).pages[0].blocks[0].en == "Hey, Senpai! Wait up!"
+
+
+def _two_lobe_bubble():
+    """Two white lobes joined by a narrow waist, like connected speech bubbles."""
+    from PIL import ImageDraw
+
+    img = Image.new("RGB", (900, 1300), (110, 110, 110))
+    d = ImageDraw.Draw(img)
+    d.ellipse([350, 100, 650, 500], fill="white", outline="black", width=4)
+    d.ellipse([250, 440, 550, 900], fill="white", outline="black", width=4)
+    d.rectangle([420, 470, 520, 520], fill="white")
+    return img
+
+
+def test_lines_stay_inside_a_bubble_with_a_waist():
+    import cv2
+
+    from mangaloc.imaging import font, layout_text, scaled_settings
+
+    gray = cv2.cvtColor(np.array(_two_lobe_bubble()), cv2.COLOR_RGB2GRAY)
+    _, labels = cv2.connectedComponents((gray > 200).astype(np.uint8), connectivity=4)
+    mask = labels == labels[300, 500]
+    ys, xs = np.nonzero(mask)
+    bbox = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+    st = scaled_settings(Settings(), 1300)
+    text = "Sex with an alpha male doesn't count as anything at all, you know"
+    lay = layout_text(text, mask, bbox, st, st.font, 40)
+    assert lay.fits and lay.size >= 18
+    f = font(st.font, lay.size)
+    for line, cx, ty in lay.lines:
+        w = f.getlength(line)
+        for y in (ty + 2, ty + lay.size - 2):
+            assert mask[y, int(cx - w / 2)] and mask[y, int(cx + w / 2)], line
+
+
+def test_blocks_sharing_a_bubble_get_separate_areas():
+    import cv2
+
+    from mangaloc.imaging import _bubble_shapes
+    from mangaloc.models import Block, Page
+
+    arr = np.array(_two_lobe_bubble())
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    blocks = [
+        Block(id="p001-b01", order=0, kind="speech", box=[470, 200, 540, 400], jp="a", en="Damn right I am!", bubble=True, bubble_box=[250, 100, 650, 900]),
+        Block(id="p001-b02", order=1, kind="speech", box=[360, 600, 440, 800], jp="b", en="I'm her husband!", bubble=True, bubble_box=[250, 100, 650, 900]),
+    ]
+    page = Page(index=0, filename="p.png", width=900, height=1300, blocks=blocks)
+    shapes = _bubble_shapes(arr, gray, page)
+    a, b = shapes["p001-b01"][0], shapes["p001-b02"][0]
+    assert not (a & b).any()
+    assert shapes["p001-b01"][1][3] < 620 and shapes["p001-b02"][1][1] > 400  # each in its own lobe
+
+
+def test_hyphenation_is_a_last_resort():
+    from mangaloc.imaging import _hyphenate, font
+
+    f = font("ComicNeue-Bold.ttf", 14)
+    head, tail = _hyphenate("recommendations!", f, f.getlength("recommendations!") * 0.7)
+    assert head.endswith("-") and head[:-1] + tail == "recommendations!"
+    assert _hyphenate("wife-stealer,", f, f.getlength("wife-stealer,") * 0.6) == ("wife-", "stealer,")
+    assert _hyphenate("short", f, 1) == ("", "")

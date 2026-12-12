@@ -87,6 +87,12 @@ def _cut_leaks(comp: np.ndarray, box, L: int) -> np.ndarray:
 BUBBLE_KINDS = {"speech", "thought", "narration"}
 
 
+# Cutting off less than this share of a white region is just shaving a sliver
+# (a tail tip, a gap in the outline); more means it was carved out of a
+# bigger white area, which needs the stricter coverage check below.
+TRIM_RATIO = 0.9
+
+
 def find_region(img: np.ndarray, gray: np.ndarray, box: list[int], allow_bubble: bool = True) -> Region:
     h, w = gray.shape
     x0, y0, x1, y1 = _clip_box(box, w, h)
@@ -106,7 +112,7 @@ def find_region(img: np.ndarray, gray: np.ndarray, box: list[int], allow_bubble:
         before = int(comp.sum())
         # Detach white areas joined through thin gaps before judging the size.
         comp = _cut_leaks(comp, (x0, y0, x1, y1), L)
-        trimmed = comp.sum() < 0.97 * before
+        trimmed = comp.sum() < TRIM_RATIO * before
         cx, cy, cw, ch = cv2.boundingRect(comp)
         area = int(comp.sum())
         # Vertical Japanese text is a narrow column inside a much wider bubble,
@@ -231,13 +237,40 @@ class Layout:
     fits: bool
 
 
-def _wrap_into(words, spans, size, fnt, cy, mask_h, offset_y, pad, cap=None):
+def _hyphenate(word: str, fnt, avail: float) -> tuple[str, str]:
+    """Split a long word as 'recommen-' + 'dations!' so the head fits in avail.
+    Keeps at least 3 letters on each side; ('', '') when it can't."""
+    if "-" in word.strip("-"):
+        # Already hyphenated: break after an existing hyphen.
+        for i in range(len(word) - 2, 0, -1):
+            if word[i] == "-" and fnt.getlength(word[: i + 1]) <= avail:
+                return word[: i + 1], word[i + 1:]
+        return "", ""
+    if len(word) < 7:
+        return "", ""
+    fits = [
+        cut
+        for cut in range(len(word) - 3, 2, -1)
+        if word[cut - 1].isalpha() and word[cut].isalpha() and fnt.getlength(word[:cut] + "-") <= avail
+    ]
+    if not fits:
+        return "", ""
+    # Prefer breaking between two consonants (recom-mendations), the way
+    # English is usually hyphenated; otherwise the longest head that fits.
+    vowels = set("aeiouyAEIOUY")
+    good = [c for c in fits if word[c - 1] not in vowels and word[c] not in vowels and c >= len(word) // 3]
+    cut = (good or fits)[0]
+    return word[:cut] + "-", word[cut:]
+
+
+def _wrap_into(words, spans, size, fnt, cy, mask_h, offset_y, pad, cap=None, hyphen=False):
     lh = int(size * 1.12)
     for n in range(1, 40):
         total = n * lh
         if total > mask_h:
             return None
         top = int(cy - total / 2) - offset_y
+        ws = list(words)
         lines, i = [], 0
         ok = True
         for li in range(n):
@@ -252,31 +285,44 @@ def _wrap_into(words, spans, size, fnt, cy, mask_h, offset_y, pad, cap=None):
                 ok = False
                 break
             line = []
-            while i < len(words):
-                cand = " ".join(line + [words[i]])
+            while i < len(ws):
+                cand = " ".join(line + [ws[i]])
                 if fnt.getlength(cand) <= avail:
-                    line.append(words[i])
+                    line.append(ws[i])
                     i += 1
                 else:
                     break
-            if not line:
-                if i < len(words):  # one word wider than the line
+            if not line and i < len(ws):
+                # One word wider than the line: hyphenate it, like a letterer.
+                head, tail = _hyphenate(ws[i], fnt, avail) if hyphen else ("", "")
+                if not head:
                     ok = False
                     break
+                ws[i:i + 1] = [head, tail]
+                line.append(head)
+                i += 1
             lines.append((" ".join(line), (band[0] + band[1]) // 2, top + li * lh + offset_y))
-            if i >= len(words):
+            if i >= len(ws):
                 break
-        if ok and i >= len(words):
+        if ok and i >= len(ws):
             # Recenter vertically for the real line count.
+            # Only if every line still fits where it lands: in a bubble with
+            # a waist, shifting can push a line into the narrow neck.
             real = len(lines) * lh
             shift = (total - real) // 2
-            return [(t, x, y + shift) for t, x, y in lines]
+            moved = []
+            for t, _, y in lines:
+                band = _band(spans, y + shift - offset_y, y + shift - offset_y + lh)
+                if band is None or fnt.getlength(t) > band[1] - band[0] - 2 * pad:
+                    return lines
+                moved.append((t, (band[0] + band[1]) // 2, y + shift))
+            return moved
         if not ok and n > 1 and i == 0:
             return None
     return None
 
 
-def _balance(res, words, spans, size, fnt, cy, mask_h, y0):
+def _balance(res, words, spans, size, fnt, cy, mask_h, y0, hyphen=False):
     """Same number of lines, but evenly filled (no one-word last line)."""
     n = len(res)
     if n < 2:
@@ -285,7 +331,7 @@ def _balance(res, words, spans, size, fnt, cy, mask_h, y0):
     cap = total / n
     longest = max(fnt.getlength(t) for t, _, _ in res)
     while cap < longest:
-        alt = _wrap_into(words, spans, size, fnt, cy, mask_h, y0, pad=1, cap=cap)
+        alt = _wrap_into(words, spans, size, fnt, cy, mask_h, y0, pad=1, cap=cap, hyphen=hyphen)
         if alt and len(alt) == n:
             return alt
         cap *= 1.06
@@ -309,11 +355,18 @@ def layout_text(text: str, mask: np.ndarray, bbox, settings: Settings, fnt_name:
     words = text.split()
     spans_abs = [(s[0] + x0, s[1] + x0) if s else None for s in spans]
 
-    for size in range(max_size, settings.min_font_size - 1, -1):
-        fnt = font(fnt_name, size)
-        res = _wrap_into(words, spans_abs, size, fnt, cy, mask_h, y0, pad=1)
-        if res:
-            return Layout(size, _balance(res, words, spans_abs, size, fnt, cy, mask_h, y0), True)
+    # Whole words at any size first; hyphenate only when nothing else fits.
+    for hyphen in (False, True):
+        for size in range(max_size, settings.min_font_size - 1, -1):
+            fnt = font(fnt_name, size)
+            # Centered first; then slide the block up/down, so text in a bubble
+            # with a waist can sit in its wide part instead of shrinking.
+            step = max(4, size // 2)
+            for off in sorted(range(-mask_h // 2, mask_h // 2 + 1, step), key=abs):
+                c = cy + off
+                res = _wrap_into(words, spans_abs, size, fnt, c, mask_h, y0, pad=1, hyphen=hyphen)
+                if res:
+                    return Layout(size, _balance(res, words, spans_abs, size, fnt, c, mask_h, y0, hyphen), True)
     # Doesn't fit: render at min size anyway, plain greedy wrap on the bbox.
     size = settings.min_font_size
     fnt = font(fnt_name, size)
@@ -366,6 +419,60 @@ def scaled_settings(settings: Settings, page_height: int) -> Settings:
     )
 
 
+def _bubble_shapes(arr: np.ndarray, gray: np.ndarray, page: Page) -> dict[str, tuple]:
+    """Lettering area for every block in a bubble: {id: (mask, bbox, bg)}.
+
+    Detected on the cleaned page, where the interior is solid, so the mask is
+    exact. Connected bubbles (two lobes joined by a neck) and bubbles holding
+    several text blocks come out as one white region; it is split between its
+    blocks, each pixel going to the nearest block box, so lines never overlap
+    and each line uses its own lobe."""
+    shapes: dict[str, tuple] = {}
+    for b in page.blocks:
+        if b.skip or not b.en.strip() or not (b.bubble and b.bubble_box):
+            continue
+        r = find_region(arr, gray, b.box, allow_bubble=b.kind in BUBBLE_KINDS)
+        mask = r.interior if r.bubble else np.zeros_like(gray, bool)
+        if not mask.any():
+            x0, y0, x1, y1 = b.bubble_box
+            mask = np.zeros_like(gray, bool)
+            mask[y0:y1, x0:x1] = True
+        shapes[b.id] = (mask, tuple(b.bubble_box), r.bg)
+
+    ids = list(shapes)
+    groups: list[list[str]] = []
+    for i in ids:
+        for g in groups:
+            if any((shapes[i][0] & shapes[j][0]).sum() > 0.5 * min(shapes[i][0].sum(), shapes[j][0].sum()) for j in g):
+                g.append(i)
+                break
+        else:
+            groups.append([i])
+
+    by_id = {b.id: b for b in page.blocks}
+    for g in groups:
+        if len(g) < 2:
+            continue
+        union = np.zeros_like(gray, bool)
+        for i in g:
+            union |= shapes[i][0]
+        dists = []
+        for i in g:
+            x0, y0, x1, y1 = by_id[i].box
+            seed = np.ones_like(gray, np.uint8)
+            seed[max(0, y0):y1, max(0, x0):x1] = 0
+            dists.append(cv2.distanceTransform(seed, cv2.DIST_L2, 3))
+        owner = np.argmin(np.stack(dists), axis=0)
+        for k, i in enumerate(g):
+            part = union & (owner == k)
+            # keep a small gap between neighbours
+            part = cv2.erode(part.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool) if part.sum() > 2000 else part
+            ys, xs = np.nonzero(part)
+            if len(xs):
+                shapes[i] = (part, (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1), shapes[i][2])
+    return shapes
+
+
 def render_page(clean: Path, dst: Path, page: Page, settings: Settings) -> list[str]:
     """Typeset English onto the cleaned page. Returns ids of blocks that overflowed."""
     settings = scaled_settings(settings, page.height)
@@ -375,6 +482,8 @@ def render_page(clean: Path, dst: Path, page: Page, settings: Settings) -> list[
     draw = ImageDraw.Draw(base)
     overflow: list[str] = []
     h, w = gray.shape
+
+    shapes = _bubble_shapes(arr, gray, page)
 
     for b in sorted(page.blocks, key=lambda x: x.order):
         text = b.en.strip()
@@ -397,16 +506,8 @@ def render_page(clean: Path, dst: Path, page: Page, settings: Settings) -> list[
             draw.text((tx, ty), text, font=fnt, fill=(0, 0, 0), stroke_width=max(2, size // 7), stroke_fill=(255, 255, 255))
             continue
 
-        if b.bubble and b.bubble_box:
-            bbox = tuple(b.bubble_box)
-            # Re-detect on the cleaned page: the interior is now solid, so the
-            # mask is exact (no holes where the Japanese text used to be).
-            r = find_region(arr, gray, b.box, allow_bubble=b.kind in BUBBLE_KINDS)
-            mask = r.interior if r.bubble else np.zeros_like(gray, bool)
-            if not mask.any():
-                mask = np.zeros_like(gray, bool)
-                mask[bbox[1]:bbox[3], bbox[0]:bbox[2]] = True
-            bg = r.bg
+        if b.id in shapes:
+            mask, bbox, bg = shapes[b.id]
         else:
             bbox = _clip_box(b.box, w, h)
             mask = np.zeros_like(gray, bool)
